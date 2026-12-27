@@ -1,7 +1,7 @@
 // Test-only Wrangler configuration consumed by apps/worker/vitest.config.ts.
 //
 // Mirrors the production wrangler.jsonc shape but is used solely by the
-// @cloudflare/vitest-pool-workers pool to provision a local miniflare D1
+// @cloudflare/vitest-plugin pool to provision a local miniflare D1
 // binding. The database_id is a stable dummy — miniflare materializes an
 // in-memory SQLite database for it; no remote state is touched.
 {
@@ -9,6 +9,7 @@
   "name": "auth2c-test",
   "main": "src/index.ts",
   "compatibility_date": "2026-07-12",
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
   "vars": { "PUBLIC_URL": "https://auth.test" },
   "d1_databases": [
     {

@@ -1,6 +1,6 @@
 {
   "name": "@auth2c/react",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "main": "./src/index.tsx",
   "types": "./src/index.tsx",
@@ -33,7 +33,7 @@
     "react": ">=18"
   },
   "dependencies": {
-    "@auth2c/auth": "0.2.0"
+    "@auth2c/auth": "0.3.0"
   },
   "devDependencies": {
     "@types/react": "19.2.17",

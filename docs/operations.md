@@ -10,15 +10,20 @@ Auth2C runs as a single Cloudflare Worker (`apps/worker`) backed by one D1 datab
 
 All production bindings are configured via `wrangler.jsonc` (vars, D1) and Wrangler secrets. See `docs/deployment.md` for provisioning commands.
 
-| Binding                | Kind       | Notes                                                              |
-| ---------------------- | ---------- | ------------------------------------------------------------------ |
-| `PUBLIC_URL`           | var        | Canonical issuer / account origin, e.g. `https://auth.example.com` |
-| `GOOGLE_CLIENT_ID`     | secret     | Google OAuth web client id                                         |
-| `GOOGLE_CLIENT_SECRET` | secret     | Google OAuth web client secret                                     |
-| `PAIRWISE_SECRET`      | secret     | HMAC key for pairwise subjects; rotation-sensitive                 |
-| `PRIVATE_JWK`          | secret     | ES256 (P-256) private signing key                                  |
-| `PUBLIC_JWK`           | secret/var | matching public key (must match `PRIVATE_JWK`)                     |
-| `DB`                   | D1 binding | database `auth2c-production`                                       |
+| Binding                | Kind       | Notes                                                               |
+| ---------------------- | ---------- | ------------------------------------------------------------------- |
+| `PUBLIC_URL`           | var        | Canonical issuer / account origin, e.g. `https://auth.example.com`  |
+| `GOOGLE_CLIENT_ID`     | secret     | Google OAuth web client id                                          |
+| `GOOGLE_CLIENT_SECRET` | secret     | Google OAuth web client secret                                      |
+| `PAIRWISE_SECRET`      | secret     | HMAC key for pairwise subjects; rotation-sensitive                  |
+| `PRIVATE_JWK`          | secret     | ES256 (P-256) private signing key                                   |
+| `PUBLIC_JWK`           | secret/var | matching public key (must match `PRIVATE_JWK`)                      |
+| `PQ_PRIVATE_JWK`       | secret     | ML-DSA-65 private signing key (optional; paired with public key)    |
+| `PQ_PUBLIC_JWK`        | secret     | ML-DSA-65 public signing key (optional; must match private key)     |
+| `PQ_KEM_PRIVATE_JWK`   | secret     | ML-KEM-768 private key for profile-at-rest encryption (optional)    |
+| `PREVIOUS_PUBLIC_JWKS` | var/secret | Retired public signing JWKs kept in JWKS during rotation (optional) |
+| `PROVIDER_SUB_SECRET`  | secret     | >= 32-byte key encrypting `provider_sub` at rest (optional)         |
+| `DB`                   | D1 binding | database `auth2c-production`                                        |
 
 ## Validating keys and secrets
 
@@ -40,10 +45,10 @@ Smoke checks against the running Worker:
 
 ```bash
 curl -s https://auth.example.com/.well-known/openid-configuration | jq .issuer
-curl -s https://auth.example.com/.well-known/jwks.json | jq '.keys[0] | {kty,crv,alg,kid}'
+curl -s https://auth.example.com/.well-known/jwks.json | jq '.keys[] | {kty,crv,alg,kid}'
 ```
 
-The `kid` must be `auth2c-v1`, `alg` `ES256`, `crv` `P-256`.
+The first keys must be the active ES256 key (`alg: "ES256"`, `crv: "P-256"`) and, when PQ signing is configured, the active ML-DSA-65 key (`alg: "ML-DSA-65"`, `kty: "AKP"`, public `pub` field only — never `priv`). Any further entries are retired keys from `PREVIOUS_PUBLIC_JWKS` (public-only, unique `kid`s). Each active key's `kid` must match its `PRIVATE_JWK` half. Discovery must list `["ES256", "ML-DSA-65"]` in `id_token_signing_alg_values_supported` when PQ signing is active, `["ES256"]` otherwise.
 
 ## Migration safety
 
@@ -113,7 +118,7 @@ Dependencies are pinned to exact versions and the lockfile is committed. The CI 
 3. Run `npm run typecheck && npm test && npm run build`.
 4. Commit both files in the same change.
 
-Never re-pin a security-relevant dependency (`jose`, `wrangler`) without running the full test suite.
+Never re-pin a security-relevant dependency (`jose`, `wrangler`) without running the full test suite. `wrangler` must remain at a version whose `workerd` supports the `webcrypto_modern_algorithms` compatibility flag (4.177.0 / workerd 1.20261217.1 or newer).
 
 ## Incident response
 
@@ -125,8 +130,26 @@ Never re-pin a security-relevant dependency (`jose`, `wrangler`) without running
 ### Compromised signing key (`PRIVATE_JWK`)
 
 1. Generate a new ES256 keypair and update `PRIVATE_JWK` / `PUBLIC_JWK`.
-2. Redeploy. Tokens signed by the old key still verify until relying parties' cached JWKS refresh; the old key remains in JWKS only if manually retained (Auth2C publishes a single key, so old tokens stop validating immediately after redeploy).
+2. Redeploy. Tokens signed by the old key still verify until relying parties' cached JWKS refresh; the old key remains in JWKS only if manually retained (Auth2C publishes one key per algorithm, so old ES256 tokens stop validating immediately after redeploy).
 3. Because sessions are bound to the live `jti`, revoking sessions is not automatic on key rotation — consider a grant revocation sweep if full invalidation is required.
+
+### Compromised post-quantum signing key (`PQ_PRIVATE_JWK`)
+
+1. Generate a new ML-DSA-65 keypair and update `PQ_PRIVATE_JWK` / `PQ_PUBLIC_JWK` (they must be updated together).
+2. Park the old public key in `PREVIOUS_PUBLIC_JWKS` during the incident to keep unaffected `pq_id_token` values verifying while relying parties refresh JWKS; remove it after the overlap window.
+3. Redeploy. Tokens signed by the compromised key fail verification once it is removed from JWKS.
+4. Sessions remain valid because they are bound to `jti`, not the signing key.
+
+### Compromised provider-sub encryption secret (`PROVIDER_SUB_SECRET`)
+
+1. The secret only protects Google subject linkage (see [security.md](security.md)); pairwise subjects and sessions remain bound to `jti`.
+2. Redeploy without `PROVIDER_SUB_SECRET`, wait for the 15-minute session TTL, then set the new secret. Rows re-encrypt on each subject's next Google callback.
+
+### Compromised profile encryption key (`PQ_KEM_PRIVATE_JWK`)
+
+1. Generate a new ML-KEM-768 key and update `PQ_KEM_PRIVATE_JWK`.
+2. Redeploy. Outstanding encrypted code profiles fail closed (`invalid_grant`); codes expire within 2 minutes, so users simply restart sign-in.
+3. Previously issued tokens are unaffected; no database migration is needed.
 
 ### Compromised or rotated `PAIRWISE_SECRET`
 

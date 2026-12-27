@@ -36,6 +36,11 @@ GOOGLE_CLIENT_SECRET=your-google-client-secret
 PAIRWISE_SECRET=<generate below>
 PRIVATE_JWK=<generate below>
 PUBLIC_JWK=<generate below>
+PQ_PRIVATE_JWK=<generate below>
+PQ_PUBLIC_JWK=<generate below>
+PQ_KEM_PRIVATE_JWK=<generate below>
+PROVIDER_SUB_SECRET=<generate below>
+PREVIOUS_PUBLIC_JWKS=<optional, see below>
 ```
 
 #### Generating a pairwise secret
@@ -73,6 +78,40 @@ console.log('PUBLIC_JWK=' + JSON.stringify(publicKey));
 ```
 
 Copy each line into `.dev.vars`. The `PRIVATE_JWK` will contain fields `{kty:"EC",crv:"P-256",x,y,d}` and `PUBLIC_JWK` will contain `{kty:"EC",crv:"P-256",x,y}` (no `d`).
+
+#### Generating post-quantum keys (ML-DSA-65 and ML-KEM-768)
+
+Optional but recommended. Requires Node.js with Web Crypto ML-DSA/ML-KEM support. Both `wrangler.jsonc` and `apps/worker/wrangler.test.jsonc` enable the `webcrypto_modern_algorithms` compatibility flag.
+
+```bash
+# ML-DSA-65 signing pair
+node -e '
+(async () => {
+  const { generateKeyPair, exportJWK } = await import("jose");
+  const { privateKey, publicKey } = await generateKeyPair("ML-DSA-65", { extractable: true });
+  console.log("PQ_PRIVATE_JWK=" + JSON.stringify(await exportJWK(privateKey)));
+  console.log("PQ_PUBLIC_JWK=" + JSON.stringify(await exportJWK(publicKey)));
+})();
+'
+
+# ML-KEM-768 profile encryption key
+node -e '
+(async () => {
+  const kp = await crypto.subtle.generateKey("ML-KEM-768", true, ["encapsulateBits", "decapsulateBits"]);
+  const { kty, alg, pub, priv } = await crypto.subtle.exportKey("jwk", kp.privateKey);
+  console.log("PQ_KEM_PRIVATE_JWK=" + JSON.stringify({ kty, alg, pub, priv }));
+})();
+'
+```
+
+Copy the outputs into `.dev.vars`. Without these secrets the Worker runs in ES256-only mode and stores `codes.profile` and `provider_sub` as plaintext.
+
+```bash
+# Provider-sub encryption secret (any >= 32-byte value)
+openssl rand -hex 32   # PROVIDER_SUB_SECRET
+```
+
+`PREVIOUS_PUBLIC_JWKS` is only needed when simulating key rotation locally; see [deployment.md](deployment.md#es256-signing-key-rotation) for the JSON shape (public-only JWKs with unique `kid`s).
 
 ### D1 local migrations
 
@@ -163,4 +202,4 @@ The Google OAuth client must have `http://localhost:8787/oauth/google/callback` 
 npm run test
 ```
 
-This runs `vitest` across all workspaces. The Worker tests use Cloudflare's Workers test pool with an isolated local D1 binding, generating deterministic ES256 Google fixtures with the real `jose` verification path.
+This runs `vitest` across all workspaces. The Worker tests use Cloudflare's Workers test pool with an isolated local D1 binding, generating deterministic ES256 Google fixtures with the real `jose` verification path, plus ML-DSA-65 and ML-KEM-768 fixtures for the post-quantum paths.

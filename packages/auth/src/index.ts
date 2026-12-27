@@ -1,7 +1,12 @@
 export type Auth2CIdentity = {
   userId: string;
-  token: string;
+  /** ES256 bearer token; null when the first-party HttpOnly cookie session is active. */
+  token: string | null;
+  /** ML-DSA-65 token carrying the same claims as `token`, or null when unavailable. */
+  pqToken: string | null;
   email: string | null;
+  /** True only when the signed token carries email_verified === true. */
+  emailVerified: boolean;
   name: string | null;
   picture: string | null;
   expiresAt: number;

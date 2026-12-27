@@ -91,28 +91,17 @@ export async function exchangeGoogleCode(
       }),
     });
     if (!res.ok) {
-      let description = "Google exchange failed";
-      try {
-        const body = (await res.json()) as { error_description?: string; error?: string };
-        description = body.error_description || body.error || description;
-      } catch {
-        /* ignore parse error */
-      }
-      // A 4xx from Google (bad code, etc.) is terminal for this flow; 5xx/network
-      // is transient. Treat any non-ok as transient-by-default so the browser
-      // may retry, except explicit invalid_grant/bad codes which are terminal.
+      // Do not echo Google's raw error_description to end users; expose a
+      // generic exchange error. 5xx/network failures are transient (retryable);
+      // 4xx (bad/expired code) is terminal for this flow.
       const transient = res.status >= 500;
-      return { ok: false, transient, message: description };
+      return { ok: false, transient, message: "Google authorization code exchange failed" };
     }
     const body = (await res.json()) as { id_token?: string };
     if (!body.id_token) return { ok: false, transient: false, message: "Missing id_token" };
     return { ok: true, exchange: { idToken: body.id_token } };
-  } catch (e) {
-    return {
-      ok: false,
-      transient: true,
-      message: e instanceof Error ? e.message : "Google exchange network error",
-    };
+  } catch {
+    return { ok: false, transient: true, message: "Google authorization code exchange failed" };
   }
 }
 

@@ -3,6 +3,7 @@
   "name": "auth2c",
   "main": "apps/worker/src/index.ts",
   "compatibility_date": "2026-07-12",
+  "compatibility_flags": ["webcrypto_modern_algorithms"],
   // Replace the example domain and database ID before a remote deployment.
   "routes": [{ "pattern": "auth.example.com", "custom_domain": true }],
   "vars": { "PUBLIC_URL": "https://auth.example.com" },

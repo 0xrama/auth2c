@@ -1,0 +1,25 @@
+version: 2
+updates:
+  # Weekly dependency updates. `webcrypto_modern_algorithms` (ML-DSA / ML-KEM
+  # WebCrypto) is an evolving Modern Algorithms draft API: bump `wrangler` /
+  # `workerd` one minor at a time and run the full test suite, which exercises
+  # the real workerd runtime via @cloudflare/vitest-plugin.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      minor-and-patch:
+        update-types:
+          - "minor"
+          - "patch"
+    ignore:
+      # wrangler/workerd move in lockstep with workerd runtime changes; review
+      # these majors/minors deliberately instead of batching them.
+      - dependency-name: "wrangler"
+      - dependency-name: "workerd"
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

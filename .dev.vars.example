@@ -10,3 +10,13 @@ PAIRWISE_SECRET=
 # ES256 (P-256) JWK pair; generate with the commands in docs/local-development.md
 PRIVATE_JWK=
 PUBLIC_JWK=
+# Optional post-quantum keys (recommended; see docs/local-development.md)
+# ML-DSA-65 signing JWK pair (AKP)
+PQ_PRIVATE_JWK=
+PQ_PUBLIC_JWK=
+# ML-KEM-768 private JWK (AKP) for profile-at-rest encryption
+PQ_KEM_PRIVATE_JWK=
+# >= 32-byte secret enabling deterministic provider_sub encryption at rest
+PROVIDER_SUB_SECRET=
+# Optional retired public signing JWKs (JSON array) kept in JWKS during rotation
+PREVIOUS_PUBLIC_JWKS=

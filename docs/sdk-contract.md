@@ -72,15 +72,17 @@ POSTs the stored token to `/session/check`. Returns `true` if active. If the ser
 ```ts
 type Auth2CIdentity = {
   userId: string; // pairwise subject (sub), origin-scoped
-  token: string; // the ES256 JWT bearer token
+  token: string | null; // the ES256 JWT bearer token; null on the account origin (HttpOnly cookie session is active)
+  pqToken: string | null; // ML-DSA-65 JWT with identical claims, or null when not configured / cookie session active
   email: string | null; // present only if requestProfile was true
+  emailVerified: boolean; // true only when the signed token carries email_verified === true
   name: string | null;
   picture: string | null;
   expiresAt: number; // epoch milliseconds
 };
 ```
 
-`email`, `name`, and `picture` are **decoded from the JWT** and are display-only — they are not cryptographically verified client-side. Use server-side verification for any authorization decision.
+`email`, `emailVerified`, `name`, and `picture` are **decoded from the JWT** and are display-only — they are not cryptographically verified client-side. Use server-side verification for any authorization decision. On the hosted account origin the ES256 token is delivered as an `HttpOnly` cookie (`a2c_session`) instead of `localStorage`; `token` and `pqToken` are `null` there and API calls authenticate via the cookie (`credentials: "same-origin"`).
 
 ## Browser events
 
@@ -128,10 +130,18 @@ const adapter = createAuth2CConvex();
 ```json
 {
   "id_token": "<ES256 JWT>",
+  "pq_id_token": "<ML-DSA-65 JWT>",
+  "cookie_session": true,
   "token_type": "Bearer",
   "expires_in": 900
 }
 ```
+
+`pq_id_token` is present when the Worker has ML-DSA-65 signing keys configured; it carries the same claims and `jti` as `id_token`. Both tokens are accepted as bearer credentials by `/session/check`, `/session/revoke`, and account routes.
+
+`cookie_session` and the `Set-Cookie: a2c_session=<ES256 token>; HttpOnly; Secure; SameSite=Lax; Max-Age=900` header appear only when the `/token` request `Origin` equals the account origin (hosted account UI). In that mode the SDK stores no bearer token in `localStorage`. `/session/revoke` also clears the cookie. State-changing cookie-authenticated requests additionally require `Origin` to equal the account origin (CSRF defense in depth on top of `SameSite=Lax`).
+
+`/.well-known/jwks.json` publishes the active ES256 and ML-DSA-65 keys first, then any retired keys (`PREVIOUS_PUBLIC_JWKS`) that remain valid during rotation.
 
 The `id_token` claims:
 
@@ -156,6 +166,14 @@ const { payload } = await jwtVerify(token, jwks, {
   audience: "origin:https://your-app.com", // scalar
 });
 
+// Post-quantum verification (ML-DSA-65): verify pq_id_token against the same JWKS.
+const { payload: pqPayload } = await jwtVerify(pqToken, jwks, {
+  issuer: "https://auth.example.com",
+  audience: "origin:https://your-app.com",
+  algorithms: ["ML-DSA-65"],
+});
+// For hybrid assurance, require both tokens to verify and their claims to match.
+
 // payload.sub is the stable, origin-scoped user id.
 // Optionally call /session/check to confirm the session is still active.
 ```
@@ -170,7 +188,7 @@ See `docs/security.md` for why local verification does not detect revocation.
 
 ## Versioning and compatibility
 
-- The hosted script and `@auth2c/auth` / `@auth2c/react` are versioned together. The current contract version is **0.2.0** (async `signOut`, exact redirect-URI fidelity, `account` profile in overview).
+- The hosted script and `@auth2c/auth` / `@auth2c/react` are versioned together. The current contract version is **0.3.0** (adds `pqToken` on `Auth2CIdentity` and `pq_id_token` in the `/token` response; 0.2.0 added async `signOut`, exact redirect-URI fidelity, and `account` profile in overview).
 - Additive changes (new optional `SignInOptions`, new identity fields) are non-breaking.
 - Removing or re-typing an existing field, or changing `signOut`'s return type, is breaking and requires a major bump and a migration note.
 - Apps should pin `@auth2c/auth` / `@auth2c/react` to an exact version and load the hosted script from the documented origin.

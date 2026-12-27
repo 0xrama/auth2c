@@ -43,7 +43,16 @@ import {
   verifyGoogleIdToken,
   type GoogleDeps,
 } from "./google.js";
-import { signIdentityToken, validateBearer } from "./tokens.js";
+import {
+  issueIdentityTokens,
+  publicJwks,
+  SESSION_COOKIE,
+  supportedSigningAlgs,
+  validateBearer,
+  type AuthenticatedSession,
+} from "./tokens.js";
+import { decryptProfileAtRest, encryptProfileAtRest } from "./pq.js";
+import { decryptProviderSub, encryptProviderSub, providerSubAliases } from "./provider-sub.js";
 import { browserClient } from "./client.js";
 import { account, docs, errorPage, home, shell } from "./pages.js";
 
@@ -51,6 +60,8 @@ const FLOW_COOKIE = "a2c_flow";
 /** Host-only, HttpOnly, Secure, SameSite=Lax cookie attributes. */
 const flowCookieAttrs = "Path=/; HttpOnly; Secure; SameSite=Lax";
 const clearFlowCookie = `${FLOW_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
+const sessionCookieAttrs = "Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=900";
+const clearSessionCookie = `${SESSION_COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax`;
 
 /** Injectable deps so tests can supply a deterministic clock and Google mock. */
 export interface HandlerDeps {
@@ -149,9 +160,7 @@ export async function handleRequest(req: Request, config: AppConfig, deps: Handl
 
   // ---- Public discovery ----
   if (url.pathname === "/.well-known/jwks.json") {
-    return json({
-      keys: [{ ...config.publicJwk, kid: "auth2c-v1", use: "sig", alg: "ES256" }],
-    });
+    return json({ keys: publicJwks(config) });
   }
   if (url.pathname === "/.well-known/openid-configuration") {
     return json({
@@ -161,7 +170,7 @@ export async function handleRequest(req: Request, config: AppConfig, deps: Handl
       jwks_uri: `${config.publicUrl}/.well-known/jwks.json`,
       response_types_supported: ["code"],
       subject_types_supported: ["pairwise"],
-      id_token_signing_alg_values_supported: ["ES256"],
+      id_token_signing_alg_values_supported: supportedSigningAlgs(config),
       code_challenge_methods_supported: ["S256"],
       scopes_supported: ["openid", "email", "profile"],
     });
@@ -202,7 +211,7 @@ export async function handleRequest(req: Request, config: AppConfig, deps: Handl
       });
     }
     await revokeSession(config.db, result.auth.claims.jti, now);
-    return json({ status: "revoked" }, 200, { "access-control-allow-origin": "*" });
+    return json({ status: "revoked" }, 200, { "access-control-allow-origin": "*", "set-cookie": clearSessionCookie });
   }
 
   // ---- Account routes: require account-origin session ----
@@ -218,16 +227,16 @@ export async function handleRequest(req: Request, config: AppConfig, deps: Handl
     }
 
     if (url.pathname === "/account/overview" && req.method === "GET") {
-      return accountOverview(config, result.auth.providerSub, result.auth.claims.jti, result.auth.profile, now, cors);
+      return accountOverview(config, result.auth.providerSubs, result.auth.claims.jti, result.auth.profile, now, cors);
     }
     if (url.pathname === "/account/grants" && req.method === "GET") {
-      return accountGrants(config, result.auth.providerSub, cors);
+      return accountGrants(config, result.auth.providerSubs, cors);
     }
     if (url.pathname === "/account/sessions/revoke" && req.method === "POST") {
-      return accountSessionsRevoke(req, config, result.auth.providerSub, now, cors);
+      return accountSessionsRevoke(req, config, result.auth.providerSubs, now, cors);
     }
     if (url.pathname === "/account/grants/revoke" && req.method === "POST") {
-      return accountGrantsRevoke(req, config, result.auth.providerSub, now, cors);
+      return accountGrantsRevoke(req, config, result.auth.providerSubs, now, cors);
     }
   }
 
@@ -358,7 +367,7 @@ async function googleCallback(
     throw new Error(verified.message);
   }
 
-  const profile =
+  const rawProfile =
     flow.request_profile === 1
       ? JSON.stringify({
           email: verified.id.email,
@@ -367,13 +376,23 @@ async function googleCallback(
           picture: verified.id.picture,
         })
       : null;
+  const profile =
+    rawProfile !== null && config.pqKemPrivateJwk
+      ? await encryptProfileAtRest(rawProfile, config.pqKemPrivateJwk)
+      : rawProfile;
 
   const rawCode = randomToken();
   const codeHash = await sha256(rawCode);
 
+  const rawProviderSub = verified.id.sub;
+  const providerSub = config.providerSubSecret
+    ? await encryptProviderSub(rawProviderSub, config.providerSubSecret)
+    : rawProviderSub;
+
   // Transactional batch: grant upsert/reactivation + code insert + flow delete.
   await completeCallbackBatch(config.db, {
-    providerSub: verified.id.sub,
+    providerSub,
+    legacyProviderSub: config.providerSubSecret ? rawProviderSub : null,
     origin: flow.origin,
     profileAllowed: flow.request_profile,
     profile,
@@ -428,12 +447,52 @@ async function tokenExchange(
   }
   const row = redeemed.row;
 
+  // Decrypt the stored profile (ML-KEM envelope when configured; legacy
+  // plaintext rows are accepted) before creating a session, so a decryption
+  // failure cannot leave an orphan active session behind.
+  let profile: Record<string, unknown> = {};
+  if (row.profile) {
+    try {
+      profile = JSON.parse(await decryptProfileAtRest(row.profile, config.pqKemPrivateJwk)) as Record<string, unknown>;
+    } catch {
+      return json({ error: "invalid_grant" }, 400, { "access-control-allow-origin": "*" });
+    }
+  }
+
+  // Resolve the raw provider subject and every DB form it may be stored under.
+  let rawProviderSub: string;
+  let storedProviderSub: string;
+  let grantProviderSubs: string[];
+  try {
+    rawProviderSub = await decryptProviderSub(row.provider_sub, config.providerSubSecret);
+    storedProviderSub = config.providerSubSecret
+      ? await encryptProviderSub(rawProviderSub, config.providerSubSecret)
+      : rawProviderSub;
+    grantProviderSubs = await providerSubAliases(row.provider_sub, config.providerSubSecret);
+  } catch {
+    return json({ error: "invalid_grant" }, 400, { "access-control-allow-origin": "*" });
+  }
+  if (!grantProviderSubs.includes(storedProviderSub)) grantProviderSubs.push(storedProviderSub);
+
+  // Sign before inserting the session so a signing failure cannot leave an
+  // orphan active session row behind.
+  const sessionId = uuid();
+  const pairwiseSub = await pairwiseSubject(config.pairwiseSecret, rawProviderSub, row.origin);
+  const { idToken, pqIdToken } = await issueIdentityTokens(config, {
+    issuer: config.publicUrl,
+    audience: audienceForOrigin(row.origin),
+    sessionId,
+    pairwiseSub,
+    profile,
+    nowMs: now,
+  });
+
   // Create the session only if an active grant still exists. If the grant was
   // revoked between code issuance and redemption, no session is created.
-  const sessionId = uuid();
   const insertedId = await insertSessionIfGrantActive(config.db, {
     sessionId,
-    providerSub: row.provider_sub,
+    providerSub: storedProviderSub,
+    grantProviderSubs,
     origin: row.origin,
     now,
   });
@@ -441,43 +500,48 @@ async function tokenExchange(
     return json({ error: "invalid_grant" }, 400, { "access-control-allow-origin": "*" });
   }
 
-  const pairwiseSub = await pairwiseSubject(config.pairwiseSecret, row.provider_sub, row.origin);
-  const profile = row.profile ? (JSON.parse(row.profile) as Record<string, unknown>) : {};
-  const idToken = await signIdentityToken(
-    config.privateJwk,
-    config.publicUrl,
-    audienceForOrigin(row.origin),
-    insertedId,
-    pairwiseSub,
-    profile,
-    now,
+  // Same-origin calls from the hosted account UI also receive an HttpOnly
+  // session cookie so the bearer token does not need to be persisted in
+  // localStorage there. Cross-origin relying parties get bearer tokens only.
+  const cookieSession = req.headers.get("origin") === config.accountOrigin;
+  return json(
+    {
+      id_token: idToken,
+      ...(pqIdToken ? { pq_id_token: pqIdToken } : {}),
+      ...(cookieSession ? { cookie_session: true } : {}),
+      token_type: "Bearer",
+      expires_in: 900,
+    },
+    200,
+    {
+      "access-control-allow-origin": "*",
+      ...(cookieSession ? { "set-cookie": `${SESSION_COOKIE}=${idToken}; ${sessionCookieAttrs}` } : {}),
+    },
   );
-
-  return json({ id_token: idToken, token_type: "Bearer", expires_in: 900 }, 200, {
-    "access-control-allow-origin": "*",
-  });
 }
 
 /** /account/overview handler. */
 async function accountOverview(
   config: AppConfig,
-  providerSub: string,
+  providerSubs: string[],
   currentJti: string,
-  profile: { email: string | null; name: string | null; picture: string | null },
+  profile: AuthenticatedSession["profile"],
   now: number,
   cors: Record<string, string>,
 ): Promise<Response> {
   const [grants, sessions] = await Promise.all([
-    listActiveGrants(config.db, providerSub),
-    listActiveSessions(config.db, providerSub, now),
+    listActiveGrants(config.db, providerSubs),
+    listActiveSessions(config.db, providerSubs, now),
   ]);
   return json(
     {
       // Safe display-only profile from the verified account-origin token.
       // Apps signed in with a stricter (private) profile do not leak through.
+      // Unverified Google emails are not exposed as trusted account email.
       account: {
         name: profile.name,
-        email: profile.email,
+        email: profile.emailVerified ? profile.email : null,
+        emailVerified: profile.emailVerified,
         picture: profile.picture,
       },
       apps: grants.map((g) => ({
@@ -498,8 +562,12 @@ async function accountOverview(
 }
 
 /** /account/grants handler. */
-async function accountGrants(config: AppConfig, providerSub: string, cors: Record<string, string>): Promise<Response> {
-  const grants = await listActiveGrants(config.db, providerSub);
+async function accountGrants(
+  config: AppConfig,
+  providerSubs: string[],
+  cors: Record<string, string>,
+): Promise<Response> {
+  const grants = await listActiveGrants(config.db, providerSubs);
   return json(
     {
       grants: grants.map((g) => ({
@@ -516,7 +584,7 @@ async function accountGrants(config: AppConfig, providerSub: string, cors: Recor
 async function accountSessionsRevoke(
   req: Request,
   config: AppConfig,
-  providerSub: string,
+  providerSubs: string[],
   now: number,
   cors: Record<string, string>,
 ): Promise<Response> {
@@ -524,7 +592,7 @@ async function accountSessionsRevoke(
   if (!body || typeof body.sessionId !== "string") {
     return json({ error: "invalid_request" }, 400, cors);
   }
-  await revokeOwnedSession(config.db, body.sessionId, providerSub, now);
+  await revokeOwnedSession(config.db, body.sessionId, providerSubs, now);
   return json({ status: "revoked" }, 200, cors);
 }
 
@@ -532,7 +600,7 @@ async function accountSessionsRevoke(
 async function accountGrantsRevoke(
   req: Request,
   config: AppConfig,
-  providerSub: string,
+  providerSubs: string[],
   now: number,
   cors: Record<string, string>,
 ): Promise<Response> {
@@ -548,7 +616,7 @@ async function accountGrantsRevoke(
   } catch {
     return json({ error: "invalid_request" }, 400, cors);
   }
-  await revokeGrantAndSessions(config.db, providerSub, targetOrigin, now);
+  await revokeGrantAndSessions(config.db, providerSubs, targetOrigin, now);
   return json({ status: "revoked" }, 200, cors);
 }
 

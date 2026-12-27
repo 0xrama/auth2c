@@ -63,6 +63,11 @@ const FLOW_COLUMNS =
 /** Injected clock so tests can use deterministic time. */
 export type Now = () => number;
 
+function sqlPlaceholders(count: number): string {
+  if (count < 1) throw new Error("provider_sub alias list must not be empty");
+  return Array.from({ length: count }, () => "?").join(",");
+}
+
 /** Result of atomically claiming a flow during callback. */
 export type ClaimedFlow =
   | { ok: true; flow: FlowRow }
@@ -163,6 +168,8 @@ export async function completeCallbackBatch(
   db: D1Database,
   args: {
     providerSub: string;
+    /** Raw provider_sub when providerSub is an encrypted token (rollout migration). */
+    legacyProviderSub: string | null;
     origin: string;
     profileAllowed: number;
     profile: string | null;
@@ -177,10 +184,33 @@ export async function completeCallbackBatch(
 ): Promise<void> {
   // Every write is conditioned on this callback still owning the exact flow
   // claim. If cleanup or another terminal path deleted/replaced the claim before
-  // the batch begins, all three statements affect zero rows and no grant/code is
+  // the batch begins, all statements affect zero rows and no grant/code is
   // minted. D1 executes the batch transactionally, so the flow cannot disappear
   // between these statements.
-  const results = await db.batch([
+  const claimGuard = "EXISTS (SELECT 1 FROM flows WHERE id = ? AND callback_claim_id = ?)";
+  const statements: D1PreparedStatement[] = [];
+
+  // Migrate legacy plaintext provider_sub rows for this subject to the
+  // encrypted token in the same transaction (rollout compatibility).
+  if (args.legacyProviderSub && args.legacyProviderSub !== args.providerSub) {
+    statements.push(
+      db
+        .prepare(`UPDATE OR IGNORE grants SET provider_sub = ? WHERE provider_sub = ? AND ${claimGuard}`)
+        .bind(args.providerSub, args.legacyProviderSub, args.flowId, args.claimId),
+      db
+        .prepare(`DELETE FROM grants WHERE provider_sub = ? AND ${claimGuard}`)
+        .bind(args.legacyProviderSub, args.flowId, args.claimId),
+      db
+        .prepare(`UPDATE sessions SET provider_sub = ? WHERE provider_sub = ? AND ${claimGuard}`)
+        .bind(args.providerSub, args.legacyProviderSub, args.flowId, args.claimId),
+      db
+        .prepare(`UPDATE codes SET provider_sub = ? WHERE provider_sub = ? AND ${claimGuard}`)
+        .bind(args.providerSub, args.legacyProviderSub, args.flowId, args.claimId),
+    );
+  }
+
+  const grantIndex = statements.length;
+  statements.push(
     db
       .prepare(
         "INSERT INTO grants (provider_sub, origin, profile_allowed, revoked_at) " +
@@ -190,6 +220,9 @@ export async function completeCallbackBatch(
           "profile_allowed = excluded.profile_allowed, revoked_at = NULL",
       )
       .bind(args.providerSub, args.origin, args.profileAllowed, args.flowId, args.claimId),
+  );
+  const codeIndex = statements.length;
+  statements.push(
     db
       .prepare(
         "INSERT INTO codes (code_hash, provider_sub, origin, redirect_uri, challenge, profile, expires_at, created_at) " +
@@ -208,12 +241,17 @@ export async function completeCallbackBatch(
         args.flowId,
         args.claimId,
       ),
+  );
+  const flowIndex = statements.length;
+  statements.push(
     db.prepare("DELETE FROM flows WHERE id = ? AND callback_claim_id = ?").bind(args.flowId, args.claimId),
-  ]);
+  );
 
-  const codeChanges = results[1]?.meta.changes ?? 0;
-  const flowDeleteChanges = results[2]?.meta.changes ?? 0;
-  if (codeChanges !== 1 || flowDeleteChanges !== 1) {
+  const results = await db.batch(statements);
+  const grantChanges = results[grantIndex]?.meta.changes ?? 0;
+  const codeChanges = results[codeIndex]?.meta.changes ?? 0;
+  const flowDeleteChanges = results[flowIndex]?.meta.changes ?? 0;
+  if (grantChanges !== 1 || codeChanges !== 1 || flowDeleteChanges !== 1) {
     throw new Error("Callback claim was lost before completion");
   }
 }
@@ -260,7 +298,10 @@ export async function insertSessionIfGrantActive(
   db: D1Database,
   args: {
     sessionId: string;
+    /** Stored form written to the new session row (encrypted token or legacy raw). */
     providerSub: string;
+    /** All provider_sub forms that may match an existing grant row. */
+    grantProviderSubs: string[];
     origin: string;
     now: number;
   },
@@ -270,10 +311,10 @@ export async function insertSessionIfGrantActive(
     .prepare(
       "INSERT INTO sessions (id, provider_sub, origin, created_at, expires_at, revoked_at) " +
         "SELECT ?, ?, ?, ?, ?, NULL " +
-        "WHERE EXISTS (SELECT 1 FROM grants WHERE provider_sub = ? AND origin = ? AND revoked_at IS NULL) " +
+        `WHERE EXISTS (SELECT 1 FROM grants WHERE provider_sub IN (${sqlPlaceholders(args.grantProviderSubs.length)}) AND origin = ? AND revoked_at IS NULL) ` +
         "RETURNING id",
     )
-    .bind(args.sessionId, args.providerSub, args.origin, args.now, expiresAt, args.providerSub, args.origin)
+    .bind(args.sessionId, args.providerSub, args.origin, args.now, expiresAt, ...args.grantProviderSubs, args.origin)
     .first<{ id: string }>();
   return row?.id ?? null;
 }
@@ -291,10 +332,12 @@ export async function getActiveSession(db: D1Database, sessionId: string, now: n
 /**
  * Load the active grant for a provider/origin, or null if none/revoked.
  */
-export async function getActiveGrant(db: D1Database, providerSub: string, origin: string): Promise<GrantRow | null> {
+export async function getActiveGrant(db: D1Database, providerSubs: string[], origin: string): Promise<GrantRow | null> {
   return db
-    .prepare("SELECT * FROM grants WHERE provider_sub = ? AND origin = ? AND revoked_at IS NULL")
-    .bind(providerSub, origin)
+    .prepare(
+      `SELECT * FROM grants WHERE provider_sub IN (${sqlPlaceholders(providerSubs.length)}) AND origin = ? AND revoked_at IS NULL`,
+    )
+    .bind(...providerSubs, origin)
     .first<GrantRow>();
 }
 
@@ -312,12 +355,14 @@ export async function revokeSession(db: D1Database, sessionId: string, now: numb
 export async function revokeOwnedSession(
   db: D1Database,
   sessionId: string,
-  providerSub: string,
+  providerSubs: string[],
   now: number,
 ): Promise<void> {
   await db
-    .prepare("UPDATE sessions SET revoked_at = ? WHERE id = ? AND provider_sub = ? AND revoked_at IS NULL")
-    .bind(now, sessionId, providerSub)
+    .prepare(
+      `UPDATE sessions SET revoked_at = ? WHERE id = ? AND provider_sub IN (${sqlPlaceholders(providerSubs.length)}) AND revoked_at IS NULL`,
+    )
+    .bind(now, sessionId, ...providerSubs)
     .run();
 }
 
@@ -328,28 +373,37 @@ export async function revokeOwnedSession(
  */
 export async function revokeGrantAndSessions(
   db: D1Database,
-  providerSub: string,
+  providerSubs: string[],
   origin: string,
   now: number,
 ): Promise<void> {
+  const placeholders = sqlPlaceholders(providerSubs.length);
   await db.batch([
     db
-      .prepare("UPDATE grants SET revoked_at = ? WHERE provider_sub = ? AND origin = ? AND revoked_at IS NULL")
-      .bind(now, providerSub, origin),
+      .prepare(
+        `UPDATE grants SET revoked_at = ? WHERE provider_sub IN (${placeholders}) AND origin = ? AND revoked_at IS NULL`,
+      )
+      .bind(now, ...providerSubs, origin),
     db
-      .prepare("UPDATE sessions SET revoked_at = ? WHERE provider_sub = ? AND origin = ? AND revoked_at IS NULL")
-      .bind(now, providerSub, origin),
-    db.prepare("DELETE FROM codes WHERE provider_sub = ? AND origin = ?").bind(providerSub, origin),
+      .prepare(
+        `UPDATE sessions SET revoked_at = ? WHERE provider_sub IN (${placeholders}) AND origin = ? AND revoked_at IS NULL`,
+      )
+      .bind(now, ...providerSubs, origin),
+    db
+      .prepare(`DELETE FROM codes WHERE provider_sub IN (${placeholders}) AND origin = ?`)
+      .bind(...providerSubs, origin),
   ]);
 }
 
 /**
  * List active grants for a provider subject (account overview / grants list).
  */
-export async function listActiveGrants(db: D1Database, providerSub: string): Promise<GrantRow[]> {
+export async function listActiveGrants(db: D1Database, providerSubs: string[]): Promise<GrantRow[]> {
   const res = await db
-    .prepare("SELECT * FROM grants WHERE provider_sub = ? AND revoked_at IS NULL ORDER BY origin")
-    .bind(providerSub)
+    .prepare(
+      `SELECT * FROM grants WHERE provider_sub IN (${sqlPlaceholders(providerSubs.length)}) AND revoked_at IS NULL ORDER BY origin`,
+    )
+    .bind(...providerSubs)
     .all<GrantRow>();
   return res.results;
 }
@@ -357,12 +411,12 @@ export async function listActiveGrants(db: D1Database, providerSub: string): Pro
 /**
  * List active sessions for a provider subject.
  */
-export async function listActiveSessions(db: D1Database, providerSub: string, now: number): Promise<SessionRow[]> {
+export async function listActiveSessions(db: D1Database, providerSubs: string[], now: number): Promise<SessionRow[]> {
   const res = await db
     .prepare(
-      "SELECT * FROM sessions WHERE provider_sub = ? AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC",
+      `SELECT * FROM sessions WHERE provider_sub IN (${sqlPlaceholders(providerSubs.length)}) AND revoked_at IS NULL AND expires_at > ? ORDER BY created_at DESC`,
     )
-    .bind(providerSub, now)
+    .bind(...providerSubs, now)
     .all<SessionRow>();
   return res.results;
 }

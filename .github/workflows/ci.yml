@@ -11,7 +11,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Install (lockfile-strict)
+        run: npm ci
+
+      # Fails the build on known vulnerabilities in production dependencies.
+      # Dev-dependency advisories are reported but do not fail the run.
+      - name: npm audit (production)
+        run: npm audit --omit=dev --audit-level=high
+
   verify:
+    needs: audit
     name: Lint, typecheck, test, build
     runs-on: ubuntu-latest
     steps:

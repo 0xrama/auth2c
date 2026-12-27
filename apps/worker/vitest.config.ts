@@ -1,7 +1,7 @@
 /**
  * Vitest configuration for the Auth2C Worker integration tests.
  *
- * Uses @cloudflare/vitest-pool-workers so tests run inside the Workers runtime
+ * Uses @cloudflare/vitest-plugin so tests run inside the Workers runtime
  * with a real (miniflare) D1 binding — transaction/batch/RETURNING/race
  * semantics are exercised for real, not mocked.
  *
@@ -11,7 +11,7 @@
  */
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-pool-workers";
+import { cloudflareTest, readD1Migrations } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));

@@ -11,11 +11,12 @@
  */
 import { env } from "cloudflare:workers";
 import { applyD1Migrations } from "cloudflare:test";
-import { exportJWK, importJWK, SignJWT, type JWK } from "jose";
+import { exportJWK, generateKeyPair, importJWK, SignJWT, type JWK } from "jose";
 import { randomToken, sha256 } from "@auth2c/protocol";
 import { handleRequest, type HandlerDeps } from "../src/app.js";
 import { validateEnv, type AppConfig, type Env as WorkerEnv } from "../src/env.js";
 import type { GoogleDeps } from "../src/google.js";
+import { PQ_KEM_ALG, PQ_SIGN_ALG, PQ_SIGN_KID } from "../src/pq.js";
 
 // `env` from cloudflare:workers is typed as `Cloudflare.Env`, an ambient
 // interface declared by @cloudflare/workers-types and intended to be merged by
@@ -76,8 +77,38 @@ export interface TestKeys {
   googleCryptoKey: CryptoKey;
   /** Imported CryptoKey for signing Auth2C identity tokens (manual cases). */
   configCryptoKey: CryptoKey;
+  /** ML-DSA-65 signing key pair and imported signing key. */
+  configPqPrivate: JWK;
+  configPqPublic: JWK;
+  configPqCryptoKey: CryptoKey;
+  /** ML-KEM-768 private JWK for profile-at-rest encryption. */
+  configKemPrivate: JWK;
 }
 let keysPromise: Promise<TestKeys> | null = null;
+
+// Modern Algorithms (ML-KEM) are not typed by @cloudflare/workers-types yet.
+const modernSubtle = crypto.subtle as unknown as {
+  generateKey(algorithm: string, extractable: boolean, keyUsages: string[]): Promise<CryptoKeyPair>;
+  exportKey(format: "jwk", key: CryptoKey): Promise<unknown>;
+};
+
+function exportedKemPrivateJwk(exported: unknown): JWK {
+  if (
+    typeof exported !== "object" ||
+    exported === null ||
+    !("kty" in exported) ||
+    !("alg" in exported) ||
+    !("pub" in exported) ||
+    !("priv" in exported)
+  ) {
+    throw new Error("Unexpected ML-KEM JWK export");
+  }
+  const { kty, alg, pub, priv } = exported;
+  if (kty !== "AKP" || alg !== PQ_KEM_ALG || typeof pub !== "string" || typeof priv !== "string") {
+    throw new Error("Unexpected ML-KEM JWK export");
+  }
+  return { kty: "AKP", alg: PQ_KEM_ALG, pub, priv };
+}
 
 export function getTestKeys(): Promise<TestKeys> {
   if (!keysPromise) {
@@ -92,6 +123,17 @@ export function getTestKeys(): Promise<TestKeys> {
       for (const k of [configPrivate, configPublic, googlePrivate, googlePublic]) k.alg = "ES256";
       const googleCryptoKey = (await importJWK({ ...googlePrivate, kid: GOOGLE_KID }, "ES256")) as CryptoKey;
       const configCryptoKey = (await importJWK({ ...configPrivate, kid: "auth2c-v1" }, "ES256")) as CryptoKey;
+
+      const pqPair = await generateKeyPair(PQ_SIGN_ALG, { extractable: true });
+      const configPqPrivate = (await exportJWK(pqPair.privateKey)) as JWK;
+      const configPqPublic = (await exportJWK(pqPair.publicKey)) as JWK;
+      configPqPrivate.alg = PQ_SIGN_ALG;
+      configPqPublic.alg = PQ_SIGN_ALG;
+      const configPqCryptoKey = (await importJWK({ ...configPqPrivate, kid: PQ_SIGN_KID }, PQ_SIGN_ALG)) as CryptoKey;
+
+      const kemPair = await modernSubtle.generateKey(PQ_KEM_ALG, true, ["encapsulateBits", "decapsulateBits"]);
+      const configKemPrivate = exportedKemPrivateJwk(await modernSubtle.exportKey("jwk", kemPair.privateKey));
+
       return {
         configPrivate,
         configPublic,
@@ -99,6 +141,10 @@ export function getTestKeys(): Promise<TestKeys> {
         googlePublic,
         googleCryptoKey,
         configCryptoKey,
+        configPqPrivate,
+        configPqPublic,
+        configPqCryptoKey,
+        configKemPrivate,
       };
     })();
   }
@@ -106,16 +152,36 @@ export function getTestKeys(): Promise<TestKeys> {
 }
 
 /** Build an AppConfig via the production validateEnv path with test keys. */
-export async function getConfig(): Promise<AppConfig> {
+export async function getConfig(
+  opts: {
+    pq?: boolean;
+    es256?: { private: JWK; public: JWK };
+    pqKeys?: { private: JWK; public: JWK };
+    previousPublicJwks?: JWK[];
+    providerSubSecret?: string;
+  } = {},
+): Promise<AppConfig> {
   const k = await getTestKeys();
+  const es256 = opts.es256 ?? { private: k.configPrivate, public: k.configPublic };
+  const pqKeys = opts.pqKeys ?? { private: k.configPqPrivate, public: k.configPqPublic };
+  const pqEnabled = opts.pq !== false;
   return validateEnv({
     DB: env.DB,
     PUBLIC_URL,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
     PAIRWISE_SECRET,
-    PRIVATE_JWK: JSON.stringify(k.configPrivate),
-    PUBLIC_JWK: JSON.stringify(k.configPublic),
+    PRIVATE_JWK: JSON.stringify(es256.private),
+    PUBLIC_JWK: JSON.stringify(es256.public),
+    ...(pqEnabled
+      ? {
+          PQ_PRIVATE_JWK: JSON.stringify(pqKeys.private),
+          PQ_PUBLIC_JWK: JSON.stringify(pqKeys.public),
+          PQ_KEM_PRIVATE_JWK: JSON.stringify(k.configKemPrivate),
+        }
+      : {}),
+    ...(opts.previousPublicJwks ? { PREVIOUS_PUBLIC_JWKS: JSON.stringify(opts.previousPublicJwks) } : {}),
+    ...(opts.providerSubSecret ? { PROVIDER_SUB_SECRET: opts.providerSubSecret } : {}),
   });
 }
 
@@ -234,10 +300,10 @@ export function baseDeps(): HandlerDeps {
 export async function call(
   method: string,
   pathAndQuery: string,
-  init: { body?: unknown; headers?: Record<string, string> } = {},
+  init: { body?: unknown; headers?: Record<string, string>; config?: AppConfig } = {},
   deps: HandlerDeps = baseDeps(),
 ): Promise<Response> {
-  const config = await getConfig();
+  const config = init.config ?? (await getConfig());
   const url = new URL(pathAndQuery, PUBLIC_URL);
   const headers = new Headers(init.headers ?? {});
   let body: BodyInit | undefined;
@@ -297,6 +363,14 @@ export function decodeJwtPayload(token: string): Record<string, unknown> {
   return JSON.parse(atob(padded)) as Record<string, unknown>;
 }
 
+/** Decode a JWT header without verification (test assertions only). */
+export function decodeJwtHeader(token: string): Record<string, unknown> {
+  const h = token.split(".")[0];
+  const s = h.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = s + "=".repeat((4 - (s.length % 4)) % 4);
+  return JSON.parse(atob(padded)) as Record<string, unknown>;
+}
+
 // ---- PKCE helpers ----
 export async function pkcePair(): Promise<{ verifier: string; challenge: string }> {
   // 32 bytes -> 43 base64url chars (the S256 minimum).
@@ -318,18 +392,22 @@ export async function signCustomIdentityToken(args: {
   issuer?: string;
   issuedAtSeconds?: number;
   expiresInSeconds?: number;
+  alg?: "ES256" | "ML-DSA-65";
 }): Promise<string> {
   const k = await getTestKeys();
   const iat = args.issuedAtSeconds ?? Math.floor(currentTime / 1000);
   const exp = iat + (args.expiresInSeconds ?? 900);
+  const alg = args.alg ?? "ES256";
+  const key = alg === "ES256" ? k.configCryptoKey : k.configPqCryptoKey;
+  const kid = alg === "ES256" ? "auth2c-v1" : PQ_SIGN_KID;
   return new SignJWT({ sub: args.sub, pairwise_sub: args.sub, ...(args.profile ?? {}) })
-    .setProtectedHeader({ alg: "ES256", kid: "auth2c-v1" })
+    .setProtectedHeader({ alg, kid })
     .setIssuer(args.issuer ?? PUBLIC_URL)
     .setAudience(args.audience)
     .setIssuedAt(iat)
     .setExpirationTime(exp)
     .setJti(args.jti)
-    .sign(k.configCryptoKey);
+    .sign(key);
 }
 
 /** Insert a session + grant row directly (for rejection / revocation tests). */
@@ -390,6 +468,7 @@ export async function authorize(
     requestProfile?: boolean;
     googleSub?: string;
     extraParams?: Record<string, string>;
+    config?: AppConfig;
   } = {},
 ): Promise<AuthorizeResult & { googleSub?: string }> {
   const redirectUri = opts.redirectUri ?? `${APP_ORIGIN}/cb`;
@@ -403,7 +482,7 @@ export async function authorize(
     ...(opts.requestProfile ? { scope: "openid email profile" } : {}),
     ...(opts.extraParams ?? {}),
   });
-  const res = await call("GET", `/authorize?${params}`);
+  const res = await call("GET", `/authorize?${params}`, { config: opts.config });
   const location = parseLocation(res);
   const flowId = location.searchParams.get("state") ?? "";
   const nonce = location.searchParams.get("nonce") ?? "";
@@ -424,27 +503,38 @@ export async function googleCallback(args: {
   flowId: string;
   googleCode?: string;
   google: GoogleDeps;
+  config?: AppConfig;
 }): Promise<Response> {
   const code = args.googleCode ?? `g-${randomToken(12)}`;
   const params = new URLSearchParams({ code, state: args.flowId });
   return call(
     "GET",
     `/oauth/google/callback?${params}`,
-    { headers: { cookie: `a2c_flow=${args.flowId}` } },
+    { headers: { cookie: `a2c_flow=${args.flowId}` }, config: args.config },
     { ...baseDeps(), google: args.google },
   );
 }
 
 /** Drive POST /token. */
-export async function tokenExchange(args: { code: string; verifier: string; redirectUri: string }): Promise<Response> {
+export async function tokenExchange(args: {
+  code: string;
+  verifier: string;
+  redirectUri: string;
+  config?: AppConfig;
+  headers?: Record<string, string>;
+}): Promise<Response> {
   return call("POST", "/token", {
     body: { code: args.code, code_verifier: args.verifier, redirect_uri: args.redirectUri },
+    headers: args.headers,
+    config: args.config,
   });
 }
 
 export interface LoginResult extends AuthorizeResult {
   auth2cCode: string;
   idToken: string;
+  pqToken: string | null;
+  tokenBody: Record<string, unknown>;
   claims: Record<string, unknown>;
   googleSub: string;
 }
@@ -457,6 +547,7 @@ export async function runLoginFlow(
     requestProfile?: boolean;
     googleSub?: string;
     googleIdTokenOpts?: GoogleSignOpts;
+    config?: AppConfig;
   } = {},
 ): Promise<LoginResult> {
   const ar = await authorize(opts);
@@ -474,12 +565,19 @@ export async function runLoginFlow(
   const cb = await googleCallback({
     flowId: ar.flowId,
     google: makeGoogleDeps({ idToken }),
+    config: opts.config,
   });
   if (cb.status !== 302) throw new Error(`/callback failed: ${cb.status}: ${await cb.text()}`);
   const auth2cCode = locationParams(cb).get("code") ?? "";
-  const tok = await tokenExchange({ code: auth2cCode, verifier: ar.verifier, redirectUri: ar.redirectUri });
+  const tok = await tokenExchange({
+    code: auth2cCode,
+    verifier: ar.verifier,
+    redirectUri: ar.redirectUri,
+    config: opts.config,
+  });
   if (tok.status !== 200) throw new Error(`/token failed: ${tok.status}: ${await tok.text()}`);
   const body = await jsonBody(tok);
   const jwt = body.id_token as string;
-  return { ...ar, auth2cCode, idToken: jwt, claims: decodeJwtPayload(jwt), googleSub };
+  const pqToken = typeof body.pq_id_token === "string" ? body.pq_id_token : null;
+  return { ...ar, auth2cCode, idToken: jwt, pqToken, tokenBody: body, claims: decodeJwtPayload(jwt), googleSub };
 }

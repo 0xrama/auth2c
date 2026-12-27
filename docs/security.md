@@ -50,11 +50,64 @@ Auth2C enforces a strict separation between relying-party apps and the account m
 - The same Google identity produces a different `sub` for every relying-party origin. The raw `provider_sub` is never exposed outside the Auth2C database.
 - Validation recomputes the expected pairwise subject from the session's stored `provider_sub` and origin; a token with a mismatched `sub` is rejected.
 
-## Browser localStorage bearer token threat model
+## Post-quantum readiness
+
+### Token signatures (ML-DSA-65, RFC 9964)
+
+- When `PQ_PRIVATE_JWK` / `PQ_PUBLIC_JWK` are configured, `/token` returns both:
+  - `id_token` — ES256 (`kid: auth2c-v1`) for relying parties on today's JOSE stack.
+  - `pq_id_token` — ML-DSA-65 (`kid: auth2c-pq-v1`) with identical claims and the same `jti`.
+- `validateBearer` accepts either token as a bearer credential; both are bound to the same live session and grant rows.
+- `/.well-known/jwks.json` publishes the active public keys (ES256 first, then the AKP ML-DSA-65 key), followed by any retired keys from `PREVIOUS_PUBLIC_JWKS`. `/.well-known/openid-configuration` advertises `["ES256", "ML-DSA-65"]` when PQ signing is active.
+- The ES256 JWK published in JWKS is a strict projection (`kty`, `crv`, `x`, `y`, `kid`) — private material can never leak even if `PUBLIC_JWK` is misconfigured with a private key; startup validation rejects a `PUBLIC_JWK` containing `d` or mismatching `PRIVATE_JWK`.
+- The composite JOSE algorithms (`draft-ietf-jose-pq-composite-sigs`) are not implemented by `jose` yet, so hybrid security is achieved by **dual issuance**: a relying party that wants PQ assurance verifies `pq_id_token` (and may additionally require `id_token` to verify with the same claims). ES256 alone remains available for compatibility during migration.
+- ML-DSA signing and verification use the Workers Web Crypto Modern Algorithms (`webcrypto_modern_algorithms` compatibility flag). `jose` 6.3.x supports pure ML-DSA JWTs and AKP JWKs.
+
+### Signing key rotation (multi-kid overlap)
+
+- Retired public keys are configured via `PREVIOUS_PUBLIC_JWKS` (public-only JWKs with unique `kid`s, max 8; private material is rejected at startup).
+- Retired keys remain in JWKS and stay accepted for bearer verification, so rotating the active ES256 or ML-DSA-65 key does not invalidate outstanding tokens; they expire naturally (15-minute TTL) during the overlap window.
+- Discovery advertises only the active issuance algorithms; verification accepts retired ML-DSA-65 keys even after active PQ issuance is disabled, smoothing a PQ rollback.
+- Rotation procedures: see [deployment.md](deployment.md#es256-signing-key-rotation).
+
+### Profile-at-rest encryption (ML-KEM-768 + AES-256-GCM)
+
+- When `PQ_KEM_PRIVATE_JWK` is configured, the profile JSON stored in `codes.profile` is encrypted with a hybrid envelope: a fresh ML-KEM-768 encapsulation produces a 32-byte shared secret; HKDF-SHA-256 derives an AES-256-GCM key; a random 16-byte salt and 12-byte IV are used; the AAD is `auth2c:profile:v1`.
+- Stored format: `pq1.<kemCiphertext>.<salt>.<iv>.<aesCiphertext>` (base64url components).
+- `/token` decapsulates and decrypts before creating the session. A corrupt or undecryptable envelope fails closed with `invalid_grant` and creates no session. Legacy plaintext rows (no `pq1.` prefix) are still accepted so in-flight codes survive the rollout.
+- The KEM private key is a Worker secret; a D1 backup alone does not expose the profile plaintext without it. Rotating `PQ_KEM_PRIVATE_JWK` invalidates in-flight codes (2-minute TTL); users re-authenticate.
+
+### Provider-subject encryption at rest (deterministic AEAD)
+
+- With `PROVIDER_SUB_SECRET` (>= 32 bytes) configured, the raw Google subject stored in `grants.provider_sub`, `sessions.provider_sub`, and `codes.provider_sub` is replaced by a deterministic encryption token: `ps1.<iv>.<ciphertext>` (base64url).
+- Construction: HKDF-SHA-256 derives two independent keys from the secret (an AES-256-GCM encryption key and an HMAC-SHA-256 IV key); the synthetic IV is the first 12 bytes of `HMAC-SHA-256(ivKey, provider_sub)`; AES-GCM authenticates with AAD `auth2c:provider-sub:v1`. Determinism preserves equality lookups (`WHERE provider_sub = ?`) and uniqueness without a plaintext column.
+- Legacy plaintext rows (no `ps1.` prefix) remain valid and are migrated to encrypted tokens inside the same transactional callback batch on the subject's next Google login. Lookups accept all alias forms during the migration window.
+- Without the secret, `provider_sub` stays plaintext (the previous behavior). The secret protects against D1-backup exfiltration linking a user to their Google subject; it does not strengthen pairwise `sub` values, which are already HMAC-derived.
+- Rotation: see [deployment.md](deployment.md#provider-sub-encryption-rotation-provider_sub_secret).
+
+### Google claims and error policy
+
+- `verifyGoogleIdToken` copies `email` and `email_verified` but does not require `email_verified === true`. The hosted account UI and `/account/overview` expose `account.email` only when `email_verified` is true; otherwise `email` is `null` and `emailVerified: false`. Relying parties receive the raw claims and must apply their own policy.
+- Google token-exchange failures return a generic `Google authorization code exchange failed` message; Google's raw `error_description` is never echoed to browsers (it is only distinguishable as transient 5xx vs terminal 4xx by retry behavior).
+- Avatar URLs from Google (`picture`) are rendered on the account page only when they parse as `https:` URLs, with `referrerpolicy="no-referrer"` on the `<img>`.
+
+### Other primitives and transport
+
+- Pairwise subjects use HMAC-SHA256 with a 256-bit secret; under Grover's algorithm this retains ~128-bit security. PKCE S256 and code hashing use SHA-256 (PQ preimage resistance ~128-bit). Session ids and flow ids are random 128/256-bit values. No change is required for these symmetric primitives; a future HMAC-SHA512 upgrade would restore 256-bit PQ security for pairwise derivation if that margin is needed.
+- Transport encryption (TLS) is terminated at Cloudflare's edge, outside the Worker. Cloudflare's edge supports hybrid post-quantum key exchange (X25519MLKEM768); Auth2C does not implement TLS itself.
+- Without the PQ secrets, the Worker stays ES256-only and stores `codes.profile` as plaintext (rollout-compatible).
+
+## Browser token storage threat model
 
 ### How tokens are stored
 
-The browser SDK stores the complete identity (including the raw JWT bearer token) in `localStorage` under the key `auth2c.identity`. The transaction record (verifier, state, redirect URI) is stored in `sessionStorage` under the key `auth2c.transaction`.
+On relying-party origins, the browser SDK stores the identity (the ES256 bearer token, the ML-DSA-65 `pqToken` when issued, and display claims) in `localStorage` under the key `auth2c.identity`. The transaction record (verifier, state, redirect URI) is stored in `sessionStorage` under the key `auth2c.transaction`.
+
+On the hosted account origin, `/token` is called same-origin and responds with `Set-Cookie: a2c_session=<ES256 token>; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=900`. The SDK then keeps `identity.token` as `null` and authenticates account requests via the cookie — no bearer token is written to `localStorage` there. `signOut` still calls `/session/revoke` (cookie-authenticated) and clears the cookie via `Max-Age=0`.
+
+### Cookie session CSRF defense
+
+Cookie-authenticated state-changing requests (`POST /session/revoke`, `/session/check`, account mutations) additionally require `Origin` to equal the account origin; `SameSite=Lax` is the first layer, this header check is the second. Cross-origin relying parties are unaffected: they use bearer tokens and never receive the cookie (the cookie is only set when the `/token` request `Origin` matches the account origin).
 
 ### XSS implications
 
@@ -98,12 +151,12 @@ The Auth2C hosted pages should add CSP headers to mitigate XSS on the account UI
 
 ## Decoded vs. verified claims
 
-The browser SDK decodes the JWT payload client-side (base64 decode of the middle segment) and exposes `userId`, `email`, `name`, `picture`, and `expiresAt` as display fields. These decoded claims are **not cryptographically verified** and must not be used for authorization decisions.
+The browser SDK decodes the JWT payload client-side (base64 decode of the middle segment) and exposes `userId`, `email`, `name`, `picture`, `expiresAt`, and `pqToken` as display fields. These decoded claims are **not cryptographically verified** and must not be used for authorization decisions.
 
 For server-side verification, relying parties should:
 
 1. Fetch JWKS from `https://auth.example.com/.well-known/jwks.json`.
-2. Verify the ES256 signature, issuer (`iss`), audience (`aud` = `origin:<your-origin>`), and expiration.
+2. Verify the ES256 signature on `id_token` or the ML-DSA-65 signature on `pq_id_token` (or both for hybrid assurance), plus issuer (`iss`), audience (`aud` = `origin:<your-origin>`), and expiration.
 3. Optionally call `/session/check` to confirm the session is still active (not revoked).
 
 ## Live revocation limitations

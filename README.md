@@ -1,6 +1,6 @@
 # Auth2C
 
-Auth2C is a zero-registration, privacy-first identity broker. An app supplies its callback URL; Auth2C derives its audience from that origin, runs Google OAuth with mandatory PKCE, and returns an ES256-signed, origin-scoped identity token.
+Auth2C is a zero-registration, privacy-first identity broker. An app supplies its callback URL; Auth2C derives its audience from that origin, runs Google OAuth with mandatory PKCE, and returns ES256- and ML-DSA-65-signed, origin-scoped identity tokens.
 
 ## What is included
 
@@ -17,18 +17,20 @@ Auth2C is a zero-registration, privacy-first identity broker. An app supplies it
 - dependency-free hosted browser SDK (`/auth2c.js`)
 - React hook (`@auth2c/react`) and Convex auth adapter
 - OpenID discovery (`/.well-known/openid-configuration`, JWKS)
+- dual ES256 + ML-DSA-65 (RFC 9964) token issuance with ES256 compatibility for existing relying parties
+- ML-KEM-768 + AES-256-GCM envelope encryption for profile data stored on authorization-code rows
 - landing page, account management UI, and hosted developer docs
 
 ## Architecture
 
 The project is a monorepo with npm workspaces:
 
-| Package             | Purpose                                                                                   |
-| ------------------- | ----------------------------------------------------------------------------------------- |
-| `apps/worker`       | Cloudflare Worker + D1 — the canonical authentication runtime                             |
-| `packages/protocol` | Portable domain primitives (PKCE, pairwise subject, base64url, SHA-256, audience parsing) |
-| `packages/auth`     | Browser SDK TypeScript types and loader (`@auth2c/auth`)                                  |
-| `packages/react`    | React hook and Convex adapter (`@auth2c/react`)                                           |
+| Package             | Purpose                                                                                       |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `apps/worker`       | Cloudflare Worker + D1 — the canonical authentication runtime (ES256 + ML-DSA-65, ML-KEM-768) |
+| `packages/protocol` | Portable domain primitives (PKCE, pairwise subject, base64url, SHA-256, audience parsing)     |
+| `packages/auth`     | Browser SDK TypeScript types and loader (`@auth2c/auth`)                                      |
+| `packages/react`    | React hook and Convex adapter (`@auth2c/react`)                                               |
 
 The Worker entry point (`apps/worker/src/index.ts`) wires environment validation and delegates all routing to `app.ts`. Data access is in `db.ts`, Google OIDC integration in `google.ts`, token signing and bearer validation in `tokens.ts`, the hosted browser SDK in `client.ts`, and HTML pages in `pages.ts`.
 
@@ -61,6 +63,10 @@ npx wrangler secret put GOOGLE_CLIENT_SECRET
 npx wrangler secret put PAIRWISE_SECRET
 npx wrangler secret put PRIVATE_JWK
 npx wrangler secret put PUBLIC_JWK
+npx wrangler secret put PQ_PRIVATE_JWK
+npx wrangler secret put PQ_PUBLIC_JWK
+npx wrangler secret put PQ_KEM_PRIVATE_JWK
+npx wrangler secret put PROVIDER_SUB_SECRET   # optional; encrypts provider_sub at rest
 npm run deploy
 ```
 
@@ -106,7 +112,9 @@ See [docs/deployment.md](docs/deployment.md) for the complete binding/secret ref
 
 ## Important notes
 
-- The browser SDK stores bearer tokens in `localStorage` — these are display-only claims. Authoritative revocation checking requires calling `/session/check` server-side.
+- `/token` returns `id_token` (ES256) and, when ML-DSA-65 keys are configured, `pq_id_token` (ML-DSA-65) with identical claims. The browser SDK exposes them as `identity.token` and `identity.pqToken`.
+- Post-quantum keys are optional for rollout; configure `PQ_PRIVATE_JWK`/`PQ_PUBLIC_JWK` together to enable ML-DSA-65 issuance and `PQ_KEM_PRIVATE_JWK` to enable profile-at-rest encryption. `PROVIDER_SUB_SECRET` additionally encrypts Google subjects at rest, and `PREVIOUS_PUBLIC_JWKS` enables zero-downtime signing key rotation. See [docs/security.md](docs/security.md).
+- The hosted account UI authenticates via an `HttpOnly` cookie session (no bearer token in `localStorage` there); relying-party SDKs store bearer tokens in `localStorage` — these are display-only claims. Authoritative revocation checking requires calling `/session/check` server-side.
 - `Auth2C.signOut()` is async: it calls `/session/revoke` before clearing local state.
 - Third-party app tokens (audience `origin:<other-origin>`) cannot access account routes; they receive `403 insufficient_scope`.
 - A signed-but-revoked token is rejected immediately at Auth2C because revocation is enforced at the session row level.

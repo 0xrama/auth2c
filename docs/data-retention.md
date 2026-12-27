@@ -27,29 +27,31 @@ Stores in-flight OAuth login flows from `/authorize` until callback completion.
 
 Stores one-time authorization codes issued at callback completion, consumed at `/token`.
 
-| Column         | Type              | Description                                                       |
-| -------------- | ----------------- | ----------------------------------------------------------------- |
-| `code_hash`    | TEXT PK           | SHA-256 hash of the raw authorization code                        |
-| `provider_sub` | TEXT              | Google identity provider subject (never exposed externally)       |
-| `origin`       | TEXT              | Canonical origin of the relying party                             |
-| `redirect_uri` | TEXT              | Exact redirect URI stored at callback; must match at redemption   |
-| `challenge`    | TEXT              | PKCE S256 challenge; must match `SHA-256(verifier)` at redemption |
-| `profile`      | TEXT, nullable    | JSON-serialized profile (email, name, picture) or null            |
-| `expires_at`   | INTEGER           | Millisecond timestamp; code is invalid after this time            |
-| `created_at`   | INTEGER, nullable | Millisecond timestamp of code creation (added in 0003)            |
+| Column         | Type              | Description                                                                                                                                  |
+| -------------- | ----------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `code_hash`    | TEXT PK           | SHA-256 hash of the raw authorization code                                                                                                   |
+| `provider_sub` | TEXT              | Google identity provider subject or `ps1.` deterministic encryption token when `PROVIDER_SUB_SECRET` is set (never exposed externally)       |
+| `origin`       | TEXT              | Canonical origin of the relying party                                                                                                        |
+| `redirect_uri` | TEXT              | Exact redirect URI stored at callback; must match at redemption                                                                              |
+| `challenge`    | TEXT              | PKCE S256 challenge; must match `SHA-256(verifier)` at redemption                                                                            |
+| `profile`      | TEXT, nullable    | Profile JSON (email, name, picture) or null; encrypted as a `pq1.` ML-KEM-768 + AES-256-GCM envelope when `PQ_KEM_PRIVATE_JWK` is configured |
+| `expires_at`   | INTEGER           | Millisecond timestamp; code is invalid after this time                                                                                       |
+| `created_at`   | INTEGER, nullable | Millisecond timestamp of code creation (added in 0003)                                                                                       |
 
 **Retention**: Codes are deleted by the scheduled cleanup when `expires_at < now` (i.e., after they have expired). The code lifetime is `CODE_TTL_MS = 120_000` (2 minutes). Successfully redeemed codes are deleted atomically at redemption time (`DELETE ... RETURNING`).
+
+**Profile encryption**: With `PQ_KEM_PRIVATE_JWK` configured, `profile` is stored as `pq1.<kemCiphertext>.<salt>.<iv>.<aesCiphertext>` (ML-KEM-768 encapsulation, HKDF-SHA-256 key derivation, AES-256-GCM with AAD `auth2c:profile:v1`). Plaintext legacy rows are still accepted at redemption. A corrupt envelope fails closed (`invalid_grant`) before a session is created.
 
 ### `grants`
 
 Stores the authorization grant linking a Google identity to a relying-party origin.
 
-| Column            | Type              | Description                                             |
-| ----------------- | ----------------- | ------------------------------------------------------- |
-| `provider_sub`    | TEXT              | Google identity provider subject (composite PK)         |
-| `origin`          | TEXT              | Canonical origin of the relying party (composite PK)    |
-| `profile_allowed` | INTEGER           | 1 if the user consented to sharing profile, 0 otherwise |
-| `revoked_at`      | INTEGER, nullable | Timestamp of revocation; null means active              |
+| Column            | Type              | Description                                                                |
+| ----------------- | ----------------- | -------------------------------------------------------------------------- |
+| `provider_sub`    | TEXT              | Google identity provider subject or `ps1.` encryption token (composite PK) |
+| `origin`          | TEXT              | Canonical origin of the relying party (composite PK)                       |
+| `profile_allowed` | INTEGER           | 1 if the user consented to sharing profile, 0 otherwise                    |
+| `revoked_at`      | INTEGER, nullable | Timestamp of revocation; null means active                                 |
 
 **Retention**: Grants have **no scheduled cleanup**. Active grants persist indefinitely. Revoked grants (with a non-null `revoked_at`) also persist indefinitely — they are retained so that the same user re-authenticating for the same origin can reactivate the grant (the callback batch uses `ON CONFLICT ... DO UPDATE SET revoked_at = NULL`).
 
@@ -57,14 +59,14 @@ Stores the authorization grant linking a Google identity to a relying-party orig
 
 Stores active authentication sessions, each bound to a grant.
 
-| Column         | Type              | Description                                               |
-| -------------- | ----------------- | --------------------------------------------------------- |
-| `id`           | TEXT PK           | Session ID; also used as the JWT `jti` claim              |
-| `provider_sub` | TEXT              | Google identity provider subject                          |
-| `origin`       | TEXT              | Canonical origin of the relying party                     |
-| `created_at`   | INTEGER           | Millisecond timestamp of session creation                 |
-| `expires_at`   | INTEGER           | Millisecond timestamp; session is invalid after this time |
-| `revoked_at`   | INTEGER, nullable | Timestamp of revocation; null means active                |
+| Column         | Type              | Description                                                 |
+| -------------- | ----------------- | ----------------------------------------------------------- |
+| `id`           | TEXT PK           | Session ID; also used as the JWT `jti` claim                |
+| `provider_sub` | TEXT              | Google identity provider subject or `ps1.` encryption token |
+| `origin`       | TEXT              | Canonical origin of the relying party                       |
+| `created_at`   | INTEGER           | Millisecond timestamp of session creation                   |
+| `expires_at`   | INTEGER           | Millisecond timestamp; session is invalid after this time   |
+| `revoked_at`   | INTEGER, nullable | Timestamp of revocation; null means active                  |
 
 **Retention**: The scheduled cleanup deletes sessions only when **both** `expires_at < now` **and** `revoked_at IS NOT NULL`. See the mismatch note below.
 
@@ -149,6 +151,8 @@ DELETE FROM codes WHERE provider_sub = ? AND origin = ?
 
 - Cloudflare D1 databases are backed up automatically by Cloudflare with point-in-time recovery capability.
 - All tables use millisecond-epoch timestamps stored as `INTEGER`.
-- The `provider_sub` column stores the raw Google subject — rotating `PAIRWISE_SECRET` does not affect this value. Pairwise subjects are derived at runtime.
+- The `provider_sub` column stores the raw Google subject, or a deterministic `ps1.<iv>.<ciphertext>` encryption token when `PROVIDER_SUB_SECRET` is configured (HKDF-SHA-256 → AES-256-GCM, synthetic HMAC IV, AAD `auth2c:provider-sub:v1`). Legacy plaintext rows migrate to tokens on the subject's next Google callback. Rotating `PAIRWISE_SECRET` does not affect this value; pairwise subjects are derived at runtime.
+- A D1 backup without `PROVIDER_SUB_SECRET` cannot recover Google subjects from `ps1.` rows (deterministic AES-GCM, 256-bit key); backups without `PQ_KEM_PRIVATE_JWK` cannot recover `pq1.` profile plaintext.
+- Encrypted `codes.profile` values in a D1 backup cannot be decrypted without `PQ_KEM_PRIVATE_JWK`; the key is held only in the Worker secret store.
 - No foreign key constraints exist between tables; referential integrity is enforced at the application level.
 - Grants persist through revocation (only `revoked_at` is set). A user who re-authenticates for the same origin reactivates the existing grant rather than creating a new one.

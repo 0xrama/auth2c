@@ -9,11 +9,11 @@
   },
   "dependencies": {
     "@auth2c/protocol": "0.1.0",
-    "jose": "6.2.3"
+    "jose": "6.3.1"
   },
   "devDependencies": {
-    "@cloudflare/vitest-pool-workers": "0.18.6",
-    "@cloudflare/workers-types": "5.20260712.1",
+    "@cloudflare/vitest-plugin": "1.13.2",
+    "@cloudflare/workers-types": "5.20261217.1",
     "typescript": "7.0.2",
     "vitest": "4.1.10"
   }
